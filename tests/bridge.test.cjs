@@ -349,3 +349,107 @@ test("pending changes are disclosed in the two-second synchronization notice", a
   await d.remote.syncRun();
   assert.deepEqual(d.noticeDetails, [{ text: "阅读进度同步完成，新进度待下次上传", duration: 2000 }]);
 });
+
+test("concurrent connect calls never double-wrap dependency methods", async () => {
+  const d = await device("device-a1", new Map());
+  d.bridge.detach();
+  const realSync = d.remote.syncRun;
+  const realStatus = d.remote.updateLastSyncMsg;
+  const realWrite = d.rcp.writeDb;
+  let release;
+  let first = true;
+  const origExists = d.adapter.exists.bind(d.adapter);
+  d.adapter.exists = async file => {
+    if (first && file.endsWith("state.json")) {
+      first = false;
+      await new Promise(resolve => { release = resolve; });
+    }
+    return origExists(file);
+  };
+  const one = d.bridge.connect();
+  const two = d.bridge.connect();
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  release();
+  await Promise.all([one, two]);
+  assert.equal(d.bridge.hooks.originalSync, realSync);
+  assert.equal(d.bridge.hooks.originalStatus, realStatus);
+  assert.equal(d.bridge.hooks.originalWrite, realWrite);
+  await d.remote.syncRun("manual");
+  assert.equal(d.syncCalls, 1);
+  assert.equal(d.bridge.report.phase, "同步和进度核对完成");
+});
+
+test("disabling while connect awaits disk I/O leaves no zombie wrappers", async () => {
+  const d = await device("device-a1", new Map());
+  d.bridge.detach();
+  const realSync = d.remote.syncRun;
+  const realStatus = d.remote.updateLastSyncMsg;
+  const realWrite = d.rcp.writeDb;
+  let release;
+  const origExists = d.adapter.exists.bind(d.adapter);
+  d.adapter.exists = async file => {
+    if (file.endsWith("state.json")) await new Promise(resolve => { release = resolve; });
+    return origExists(file);
+  };
+  const pending = d.bridge.connect();
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  d.bridge.disabled = true;
+  d.bridge.detach();
+  release();
+  await pending;
+  assert.equal(d.remote.syncRun, realSync);
+  assert.equal(d.remote.updateLastSyncMsg, realStatus);
+  assert.equal(d.rcp.writeDb, realWrite);
+  assert.equal(d.bridge.hooks, null);
+});
+
+test("stale status bar refreshes with historical failures do not fail an active sync", async () => {
+  const d = await device("device-a1", new Map());
+  d.remote.duringSync = async () => {
+    d.remote.updateLastSyncMsg(undefined, "not_syncing", BASE_TIME - 60000, BASE_TIME - 30000);
+    d.remote.updateLastSyncMsg("manual", "not_syncing", BASE_TIME - 1000, BASE_TIME - 1000);
+  };
+  await d.remote.syncRun("manual");
+  assert.equal(d.syncCalls, 1);
+  assert.equal(d.bridge.report.phase, "同步和进度核对完成");
+});
+
+test("missing completion callback and explicit sync failure report distinct messages", async () => {
+  const d = await device("device-a1", new Map());
+  d.remote.fail = true;
+  await d.remote.syncRun("manual");
+  assert.match(d.bridge.report.phase, /未确认成功（同步报错）/);
+  d.bridge.detach();
+  d.remote.syncRun = async () => "early-exit";
+  await d.bridge.connect();
+  await d.remote.syncRun("manual");
+  assert.match(d.bridge.report.phase, /未确认成功（未收到完成回调）/);
+});
+
+test("reconnecting over a marked wrapper unwraps to the original dependency method", async () => {
+  const d = await device("device-a1", new Map());
+  const realSync = d.bridge.hooks.originalSync;
+  const realStatus = d.bridge.hooks.originalStatus;
+  const realWrite = d.bridge.hooks.originalWrite;
+  // Simulate an orphaned 0.1.2 wrapper left on the dependency instance.
+  d.bridge.hooks = null;
+  await d.bridge.connect();
+  assert.equal(d.bridge.hooks.originalSync, realSync);
+  assert.equal(d.bridge.hooks.originalStatus, realStatus);
+  assert.equal(d.bridge.hooks.originalWrite, realWrite);
+  await d.remote.syncRun("manual");
+  assert.equal(d.syncCalls, 1);
+  assert.equal(d.bridge.report.phase, "同步和进度核对完成");
+});
+
+test("reconnecting over an unmarked legacy 0.1.1 wrapper fails with a restart prompt", async () => {
+  const d = await device("device-a1", new Map());
+  d.bridge.detach();
+  const bridge = d.bridge;
+  const originalSync = d.remote.syncRun;
+  d.remote.syncRun = function (...args) {
+    if (!bridge.settings.enabled || args[0] === "dry" || bridge.disabled) return originalSync.apply(this, args);
+    return bridge.aroundSync(this, originalSync, args);
+  };
+  await assert.rejects(() => d.bridge.connect(), /请重启 Obsidian/);
+});

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 — 2026-12-19
+
+- Serialize `connect()` and re-check plugin lifecycle and dependency instances after async I/O to prevent double-wrapping `Remotely Save` and `Remember cursor position` methods (which caused sync calls to abort with "同步或进度核对正在进行" / "Remotely Save 未确认成功" and froze the status bar).
+- Tag installed wrappers with a non-enumerable symbol so reconnecting unwraps to the original dependency method, and prompt for an Obsidian restart if an unmarked legacy 0.1.1 wrapper remains in memory.
+- Filter `updateLastSyncMsg` callbacks by active sync trigger and start timestamp so Remotely Save's 30-second idle status-bar refresh timer cannot poison an active sync with historical failure timestamps.
+- Distinguish explicit sync failures from missing completion callbacks in bridge error messages.
+
 ## 0.1.1 — 2026-10-17
 
 - Show a two-second in-app notice after successful synchronization or manual position restoration.

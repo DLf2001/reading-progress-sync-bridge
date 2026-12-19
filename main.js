@@ -4,8 +4,28 @@ const ROOT = "阅读进度同步";
 const DEVICE_KEY = "reading-progress-sync-bridge:device-v1";
 const MAX_BYTES = 5 * 1024 * 1024;
 const FUTURE_MS = 5 * 60 * 1000;
+const WRAPPER_META = Symbol.for("reading-progress-sync-bridge:wrapper-v1");
 const clone = value => JSON.parse(JSON.stringify(value));
 const signature = value => JSON.stringify(position(value));
+const markWrapper = function (wrapper, original) {
+  Object.defineProperty(wrapper, WRAPPER_META, { value: { original }, enumerable: false });
+  return wrapper;
+};
+const unwrapMethod = function (fn) {
+  const seen = new Set();
+  let current = fn;
+  while (typeof current === "function" && current[WRAPPER_META] && !seen.has(current)) {
+    seen.add(current);
+    current = current[WRAPPER_META].original;
+  }
+  return current;
+};
+const isLegacySyncWrapper = function (fn) {
+  if (typeof fn !== "function" || fn[WRAPPER_META]) return false;
+  const text = Function.prototype.toString.call(fn);
+  return text.includes("bridge.aroundSync(this, originalSync, args)") &&
+    text.includes("!bridge.settings.enabled || args[0] === \"dry\" || bridge.disabled");
+};
 
 const safePath = function (value) {
   return typeof value === "string" && value.length > 0 && !value.includes("\\") &&
@@ -194,6 +214,7 @@ module.exports = class ReadingProgressSyncBridge extends ObsidianPlugin {
     this.ownPath = `${ROOT}/devices/${this.identity.id}.json`;
     this.local = { baselines: {} };
     this.dbWriteTail = Promise.resolve();
+    this.connectPromise = null;
     this.running = false;
     this.disabled = false;
     this.statusEl = this.addStatusBarItem();
@@ -226,36 +247,64 @@ module.exports = class ReadingProgressSyncBridge extends ObsidianPlugin {
     return { rcp, remote };
   }
 
-  async connect() {
+  connect() {
+    if (this.disabled) return Promise.resolve();
+    if (this.connectPromise) return this.connectPromise;
+    const task = this.connectOnce().finally(() => {
+      if (this.connectPromise === task) this.connectPromise = null;
+    });
+    this.connectPromise = task;
+    return task;
+  }
+
+  isConnectedTo(rcp, remote) {
+    return this.hooks?.rcp === rcp && this.hooks.remote === remote &&
+      remote.syncRun === this.hooks.wrappedSync &&
+      remote.updateLastSyncMsg === this.hooks.wrappedStatus &&
+      rcp.writeDb === this.hooks.wrappedWrite;
+  }
+
+  async connectOnce() {
     if (this.disabled) return;
     const { rcp, remote } = this.deps();
-    if (this.hooks?.rcp === rcp && this.hooks.remote === remote) return;
-    this.detach();
+    if (this.isConnectedTo(rcp, remote)) return;
     await this.ensureDir(this.localRoot);
     const localPath = `${this.localRoot}/state.json`;
+    let nextLocal = this.local;
     if (await this.adapter().exists(localPath)) {
-      this.local = JSON.parse(await this.adapter().read(localPath));
-      if (!this.local.baselines || typeof this.local.baselines !== "object") throw new Error("本机核对状态格式无效");
+      nextLocal = JSON.parse(await this.adapter().read(localPath));
+      if (!nextLocal.baselines || typeof nextLocal.baselines !== "object") throw new Error("本机核对状态格式无效");
     }
-    this.own = await this.loadOwn();
+    const nextOwn = await this.loadOwn();
+    // Re-check lifecycle and dependency instances after async I/O.
+    if (this.disabled) return;
+    const current = this.deps();
+    if (current.rcp !== rcp || current.remote !== remote || this.isConnectedTo(rcp, remote)) return;
+    this.detach();
+    if (isLegacySyncWrapper(remote.syncRun)) {
+      throw new Error("检测到旧版桥接残留包装，请重启 Obsidian 后再启用");
+    }
+    this.local = nextLocal;
+    this.own = nextOwn;
     // The wrappers must preserve each dependency's dynamic receiver.
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- The dependency wrappers require their own dynamic this receiver.
     const bridge = this;
-    const originalSync = remote.syncRun;
-    const originalStatus = remote.updateLastSyncMsg;
-    const originalWrite = rcp.writeDb;
-    const wrappedWrite = function (db) { return bridge.writeLocalDb(rcp, clone(db)); };
-    const wrappedStatus = function (trigger, status, successAt, failureAt) {
-      if (bridge.activeResult && status === "not_syncing") {
-        if (typeof successAt === "number" && successAt > 0) bridge.activeResult.success = true;
-        if (typeof failureAt === "number" && failureAt > 0) bridge.activeResult.failed = true;
+    const originalSync = unwrapMethod(remote.syncRun);
+    const originalStatus = unwrapMethod(remote.updateLastSyncMsg);
+    const originalWrite = unwrapMethod(rcp.writeDb);
+    const wrappedWrite = markWrapper(function (db) { return bridge.writeLocalDb(rcp, clone(db)); }, originalWrite);
+    const wrappedStatus = markWrapper(function (trigger, status, successAt, failureAt) {
+      const active = bridge.activeResult;
+      if (active && status === "not_syncing" && trigger === active.trigger) {
+        if (typeof successAt === "number" && successAt >= active.startedAt) active.success = true;
+        if (typeof failureAt === "number" && failureAt >= active.startedAt) active.failed = true;
       }
       return originalStatus.apply(this, arguments);
-    };
-    const wrappedSync = function (...args) {
+    }, originalStatus);
+    const wrappedSync = markWrapper(function (...args) {
       if (!bridge.settings.enabled || args[0] === "dry" || bridge.disabled) return originalSync.apply(this, args);
       return bridge.aroundSync(this, originalSync, args);
-    };
+    }, originalSync);
     rcp.writeDb = wrappedWrite;
     remote.syncRun = wrappedSync;
     remote.updateLastSyncMsg = wrappedStatus;
@@ -402,12 +451,15 @@ module.exports = class ReadingProgressSyncBridge extends ObsidianPlugin {
         this.fail(error);
       }
       // A bridge failure must not stop ordinary note synchronization.
-      this.activeResult = { success: false, failed: false };
+      this.activeResult = { trigger: args[0] ?? "manual", startedAt: Date.now(), success: false, failed: false };
       syncReturn = await original.apply(remote, args);
       if (!preflightOK) return syncReturn;
       if (this.disabled) return syncReturn;
-      if (!this.activeResult.success || this.activeResult.failed) {
-        throw new Error("Remotely Save 未确认成功，保留本机进度，未自动导入云端位置");
+      if (this.activeResult.failed) {
+        throw new Error("Remotely Save 未确认成功（同步报错），保留本机进度，未自动导入云端位置");
+      }
+      if (!this.activeResult.success) {
+        throw new Error("Remotely Save 未确认成功（未收到完成回调），保留本机进度，未自动导入云端位置");
       }
       if (!(await this.adapter().exists(this.ownPath)) || (await this.adapter().read(this.ownPath)) !== exported) {
         await this.adapter().write(this.ownPath, exported);

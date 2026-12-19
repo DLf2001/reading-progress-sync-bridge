@@ -8,7 +8,7 @@
 
 **每台电脑都需要安装并启用这三个插件：Remember cursor position、Remotely Save 和 Reading Progress Sync Bridge。** 前者负责记录与恢复位置，Remotely Save 负责云端同步，本插件负责进度合并、核对和完成提示。
 
-版本 0.1.1。基准环境：Obsidian 1.14.4、Remember cursor position 1.0.16、Remotely Save 0.5.25。
+版本 0.1.2。基准环境：Obsidian 1.14.4、Remember cursor position 1.0.16、Remotely Save 0.5.25。
 
 由 [DLf2001](https://github.com/DLf2001) 维护的独立第三方插件，与 Obsidian、Remember cursor position 和 Remotely Save 官方无隶属关系。支持桌面版 Obsidian 1.14.4 及以上，可从 [Obsidian 社区页面](https://community.obsidian.md/plugins/reading-progress-sync-bridge) 安装。
 
